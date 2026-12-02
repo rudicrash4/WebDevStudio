@@ -71,7 +71,8 @@ object LfsUtil {
     fun parseRepoUrl(input: String): Pair<String, String>? {
         var t = input.trim().removeSuffix("/").removeSuffix(".git")
         if (t.isEmpty()) return null
-        t = t.substringAfter("github.com:", t).substringAfter("github.com/", t)
+        t = t.substringAfter("github.com:", t)
+        t = t.substringAfter("github.com/", t)
         t = t.substringAfterLast('@', t).removePrefix("https://").removePrefix("http://")
         val parts = t.split('/').filter { it.isNotEmpty() }
         if (parts.size != 2) return null
