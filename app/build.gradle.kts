@@ -21,7 +21,7 @@ android {
         targetSdk = 28
         // versionCode naik otomatis di CI (nomor run GitHub Actions) agar setiap APK baru dapat memperbarui yang lama.
         versionCode = 1000 + (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0)
-        versionName = "0.5.0"
+        versionName = "0.6.0"
     }
 
     // Kunci penandatangan TETAP (app/debug.keystore) untuk semua build. Tanpa ini setiap runner CI
@@ -96,4 +96,6 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.tukaani:xz:1.10")
+
+    testImplementation("junit:junit:4.13.2")
 }

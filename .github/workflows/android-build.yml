@@ -18,6 +18,8 @@ concurrency:
 jobs:
   build-debug-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # membuat GitHub Release
     timeout-minutes: 45
 
     steps:
@@ -96,6 +98,9 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      - name: Unit test (Git LFS, parser URL repo)
+        run: ./gradlew --no-daemon --stacktrace testDebugUnitTest
+
       - name: Build Debug APK
         run: ./gradlew --no-daemon --stacktrace assembleDebug
 
@@ -130,3 +135,33 @@ jobs:
             app/build/reports
             app/build/outputs/logs
           if-no-files-found: ignore
+
+      # ---- GitHub Release: APK langsung bisa diunduh dari halaman Releases (hanya push ke main) ----
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          VERSION="$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)"
+          CODE=$((1000 + GITHUB_RUN_NUMBER))
+          TAG="v${VERSION}"
+          mkdir -p release
+          APK="release/WebDevStudio-v${VERSION}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+          SIG="$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | grep 'SHA-256' | head -n 1 | sed 's/.*: //')"
+          {
+            echo "APK WebDev Studio **v${VERSION}** (versionCode ${CODE}, build #${GITHUB_RUN_NUMBER})."
+            echo
+            echo "Commit: ${GITHUB_SHA}"
+            echo
+            echo "Pasang langsung di atas versi sebelumnya (nama paket & kunci tanda tangan sama; data tetap)."
+            echo "Sidik jari sertifikat (SHA-256): \`${SIG}\`"
+          } > release/notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+            gh release edit "$TAG" --title "WebDev Studio v${VERSION}" --notes-file release/notes.md --latest
+          else
+            gh release create "$TAG" "$APK" --target "$GITHUB_SHA" --title "WebDev Studio v${VERSION}" --notes-file release/notes.md --latest
+          fi
+          gh release view "$TAG" --json url,assets --jq '.url, (.assets[] | .name + " " + (.size|tostring))'

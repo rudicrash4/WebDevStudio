@@ -27,7 +27,8 @@ atau browser eksternal. Tanpa Termux, tanpa upload ke internet.
 | Ukuran layar | Preset ponsel/tablet/laptop/desktop + ukuran kustom (px CSS), putar, skala otomatis agar muat; UA desktop otomatis untuk lebar ≥ 900 |
 | Editor kode | Ketuk file di Explorer untuk mengedit (pewarnaan sintaks JS/TS/JSON/HTML/CSS, nomor baris, undo/redo, baris tombol karakter cepat); buat file/folder, ganti nama, hapus lewat menu ⋮; perubahan SAF ditulis ke folder asli (butuh izin tulis — impor ulang folder lama sekali) dan disalin ke workspace Node agar HMR melihatnya |
 | Data web | Menu browser: **Hapus data web** (cache, service worker, Cache API, localStorage, IndexedDB, cookie). Setelah file diubah di editor, halaman Static dimuat ulang otomatis tanpa cache/service worker lama (opsi: hapus semua data) |
-| GitHub | Hubungkan dengan Personal Access Token (disimpan terenkripsi Android Keystore); unggah proyek sebagai satu commit lewat Git Data API ke repo yang ada/baru; melewati file yang tidak berubah; mengecualikan `node_modules`, `.git`, `.env*`, `*.pem`, `*.key`; tidak menghapus file di repo |
+| GitHub Uploader | Tab **GitHub**: pilih file (banyak) dan/atau folder apa pun → satu commit ke repo (link .git + username + token). **Git LFS** untuk file besar: batas MB + daftar ekstensi; aplikasi menghitung SHA-256, memakai LFS batch API (upload + verify), mengunggah pointer dan memperbarui `.gitattributes`. Tanpa LFS file > 25 MB dilewati |
+| GitHub (proyek) | Hubungkan dengan Personal Access Token (disimpan terenkripsi Android Keystore); unggah proyek sebagai satu commit lewat Git Data API ke repo yang ada/baru; melewati file yang tidak berubah; mengecualikan `node_modules`, `.git`, `.env*`, `*.pem`, `*.key`; tidak menghapus file di repo |
 | Developer tools | Console (console.*, exception, resource error), Network Monitor (server + fetch/XHR), Error Viewer (tipe, pesan, file, baris, stack) |
 | Server Manager | START / STOP / RESTART / PREVIEW, status **RUNNING hanya setelah port benar-benar menerima koneksi TCP** |
 | Lifecycle | Foreground Service + notifikasi + tombol "Stop semua"; semua proses anak (mis. esbuild) dihentikan saat Stop / app di-swipe |
@@ -120,6 +121,11 @@ Semua build ditandatangani dengan kunci tetap `app/debug.keystore` dan memakai `
 `versionCode` = 1000 + nomor run GitHub Actions. Jadi APK baru **memperbarui** yang lama tanpa bentrok dan data (proyek, pengaturan) tetap.
 Build lama yang ditandatangani kunci acak CI harus di-uninstall **satu kali**; setelah itu pembaruan berjalan mulus.
 Kunci ini kunci debug yang publik di repo — cukup untuk sideload pribadi, bukan untuk distribusi/Play Store.
+
+## Releases
+
+Setiap push ke `main` menjalankan build dan **menerbitkan APK di halaman Releases** (`v<versionName>`, aset `WebDevStudio-v<versionName>.apk`).
+Unduh dari https://github.com/rudicrash4/WebDevStudio/releases/latest dan pasang di atas versi lama.
 
 ## Build lewat GitHub Actions
 

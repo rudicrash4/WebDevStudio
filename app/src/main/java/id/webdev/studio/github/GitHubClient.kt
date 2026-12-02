@@ -7,7 +7,12 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
-import android.util.Base64
+import java.io.InputStream
+
+/** Satu file yang akan diunggah; [path] relatif terhadap akar repo (atau subfolder). */
+class UploadItem(val path: String, val size: Long, val open: () -> InputStream?)
+
+data class LfsConfig(val enabled: Boolean = false, val thresholdBytes: Long = 25_000_000L, val extensions: Set<String> = emptySet())
 
 class GitHubException(message: String, val code: Int = -1) : Exception(message)
 
@@ -100,43 +105,55 @@ class GitHubClient(private val token: String) {
         else name == ".DS_Store" || name == "Thumbs.db" || name == ".env" || name.startsWith(".env.") && name != ".env.example" ||
             name.endsWith(".pem") || name.endsWith(".key")
 
-    private fun gitBlobSha(data: ByteArray): String {
-        val md = MessageDigest.getInstance("SHA-1")
-        md.update("blob ${data.size}\u0000".toByteArray())
-        md.update(data)
-        return md.digest().joinToString("") { "%02x".format(it) }
-    }
+    private fun gitBlobSha(data: ByteArray) = LfsUtil.gitBlobSha(data)
 
-    /**
-     * Unggah isi proyek sebagai SATU commit. File yang sama persis dengan isi repo tidak diunggah ulang;
-     * file di repo yang tidak ada di proyek TIDAK dihapus. node_modules, .git, file .env dan kunci privat dikecualikan.
-     */
-    fun upload(
-        fs: ProjectFs, repo: GhRepo, branch: String, message: String, subdir: String,
-        onProgress: (String) -> Unit, cancelled: () -> Boolean
-    ): UploadResult {
-        val skipped = ArrayList<String>()
-        val prefix = subdir.trim('/').let { if (it.isEmpty()) "" else "$it/" }
-
-        // 1) kumpulkan file
-        onProgress("Membaca daftar file…")
-        val files = ArrayList<Pair<String, Long>>()
+    /** Ambil daftar file dari [fs] (sama dengan aturan pengecualian proyek); path diberi [base] di depannya. */
+    fun collect(fs: ProjectFs, base: String, skipped: MutableList<String>, cancelled: () -> Boolean): List<UploadItem> {
+        val out = ArrayList<UploadItem>()
         fun walk(dir: String) {
             for (e in fs.list(dir)) {
                 if (cancelled()) throw GitHubException("Dibatalkan")
-                if (excluded(e.name, e.isDir)) { if (!e.isDir) skipped.add("${e.path} (dikecualikan)"); continue }
-                if (e.isDir) walk(e.path) else files.add(e.path to e.size)
+                if (excluded(e.name, e.isDir)) { if (!e.isDir) skipped.add("${base}${e.path} (dikecualikan)"); continue }
+                if (e.isDir) walk(e.path) else { val p = e.path; out.add(UploadItem(base + p, e.size) { fs.open(p) }) }
             }
         }
         walk("")
-        if (files.isEmpty()) throw GitHubException("Proyek tidak berisi file yang bisa diunggah")
-        if (files.size > MAX_FILES) throw GitHubException("Terlalu banyak file (${files.size} > $MAX_FILES). Unggah hasil build atau kecualikan folder besar.")
+        return out
+    }
 
-        // 2) posisi branch
+    /** Unggah isi proyek ([fs]) sebagai satu commit. File > [lfs].threshold memakai Git LFS bila diaktifkan. */
+    fun upload(
+        fs: ProjectFs, repo: GhRepo, branch: String, message: String, subdir: String,
+        onProgress: (String) -> Unit, cancelled: () -> Boolean, lfs: LfsConfig = LfsConfig()
+    ): UploadResult {
+        val skipped = ArrayList<String>()
+        onProgress("Membaca daftar file…")
+        val items = collect(fs, "", skipped, cancelled)
+        return uploadItems(items, skipped, repo, branch, message, subdir, onProgress, cancelled, lfs)
+    }
+
+    private class Prepared(val item: UploadItem, val path: String)
+
+    /**
+     * Unggah [items] (file/folder apa pun) sebagai SATU commit lewat Git Data API.
+     * File yang sama persis dengan isi repo tidak diunggah ulang; file di repo tidak dihapus.
+     * File besar → Git LFS (batch API + pointer + .gitattributes) bila [lfs] aktif.
+     */
+    fun uploadItems(
+        items0: List<UploadItem>, skipped: MutableList<String>, repo: GhRepo, branch: String, message: String, subdir: String,
+        onProgress: (String) -> Unit, cancelled: () -> Boolean, lfs: LfsConfig
+    ): UploadResult {
+        val prefix = subdir.trim('/').let { if (it.isEmpty()) "" else "$it/" }
+        // path ganda: yang terakhir menang
+        val items = LinkedHashMap<String, UploadItem>().also { m -> items0.forEach { m[prefix + it.path.trimStart('/')] = it } }.map { Prepared(it.value, it.key) }
+        if (items.isEmpty()) throw GitHubException("Tidak ada file yang bisa diunggah")
+        if (items.size > MAX_FILES) throw GitHubException("Terlalu banyak file (${items.size} > $MAX_FILES). Pecah menjadi beberapa unggahan.")
+
+        // posisi branch
         onProgress("Memeriksa branch $branch…")
         val repoPath = "/repos/${repo.fullName}"
         var ref = call("GET", "$repoPath/git/ref/heads/$branch")
-        var parentSha: String
+        val parentSha: String
         var createBranch = false
         if (ref.first == 404 || ref.first == 409) {
             val def = call("GET", "$repoPath/git/ref/heads/${repo.defaultBranch}")
@@ -144,7 +161,7 @@ class GitHubClient(private val token: String) {
                 // repo benar-benar kosong: Git Data API butuh minimal satu commit -> inisialisasi lewat Contents API
                 onProgress("Repo kosong, membuat commit awal…")
                 ok(call("PUT", "$repoPath/contents/README.md", JSONObject().put("message", "Initial commit")
-                    .put("content", Base64.encodeToString("# ${repo.fullName.substringAfter('/')}\n".toByteArray(), Base64.NO_WRAP))
+                    .put("content", java.util.Base64.getEncoder().encodeToString("# ${repo.fullName.substringAfter('/')}\n".toByteArray()))
                     .put("branch", repo.defaultBranch)), "Inisialisasi repo kosong")
                 ref = call("GET", "$repoPath/git/ref/heads/${repo.defaultBranch}")
                 parentSha = ok(ref, "Baca branch").getJSONObject("object").getString("sha")
@@ -159,38 +176,64 @@ class GitHubClient(private val token: String) {
         val baseCommit = ok(call("GET", "$repoPath/git/commits/$parentSha"), "Baca commit")
         val baseTreeSha = baseCommit.getJSONObject("tree").getString("sha")
 
-        // 3) tree remote (untuk melewati file yang tidak berubah)
+        // tree remote (untuk melewati file yang tidak berubah)
         onProgress("Membandingkan dengan isi repo…")
         val remote = HashMap<String, String>()
         val tr = call("GET", "$repoPath/git/trees/$baseTreeSha?recursive=1")
         if (tr.first in 200..299) {
-            val o = JSONObject(tr.second)
-            val arr = o.optJSONArray("tree") ?: JSONArray()
+            val arr = JSONObject(tr.second).optJSONArray("tree") ?: JSONArray()
             for (i in 0 until arr.length()) { val t = arr.getJSONObject(i); if (t.optString("type") == "blob") remote[t.getString("path")] = t.getString("sha") }
         }
 
-        // 4) unggah blob untuk file yang berubah
         val entries = JSONArray()
-        var uploaded = 0; var unchanged = 0
-        files.forEachIndexed { i, (path, size) ->
-            if (cancelled()) throw GitHubException("Dibatalkan")
-            onProgress("(${i + 1}/${files.size}) $path")
-            if (size > MAX_FILE_BYTES) { skipped.add("$path (${size / 1_000_000} MB > ${MAX_FILE_BYTES / 1_000_000} MB)"); return@forEachIndexed }
-            val data = try {
-                fs.open(path)?.use { s -> ByteArrayOutputStream().also { s.copyTo(it) }.toByteArray() }
-            } catch (e: Exception) { null }
-            if (data == null) { skipped.add("$path (tidak bisa dibaca)"); return@forEachIndexed }
-            val remotePath = prefix + path
-            val sha = gitBlobSha(data)
-            if (remote[remotePath] == sha) { unchanged++; return@forEachIndexed }
-            val b = ok(call("POST", "$repoPath/git/blobs", JSONObject().put("content", Base64.encodeToString(data, Base64.NO_WRAP)).put("encoding", "base64")),
-                "Unggah $path")
-            entries.put(JSONObject().put("path", remotePath).put("mode", "100644").put("type", "blob").put("sha", b.getString("sha")))
-            uploaded++
-        }
-        if (uploaded == 0) return UploadResult(null, 0, unchanged, skipped, "Tidak ada perubahan — repo sudah sama dengan proyek.")
+        val lfsPaths = ArrayList<String>()
+        var uploaded = 0; var unchanged = 0; var lfsCount = 0
+        var lfsLogin: String? = null
+        fun treeEntry(path: String, blobSha: String) =
+            entries.put(JSONObject().put("path", path).put("mode", "100644").put("type", "blob").put("sha", blobSha))
+        fun blob(bytes: ByteArray, what: String): String =
+            ok(call("POST", "$repoPath/git/blobs", JSONObject().put("content", java.util.Base64.getEncoder().encodeToString(bytes)).put("encoding", "base64")), what).getString("sha")
 
-        // 5) tree → commit → ref
+        items.forEachIndexed { i, pr ->
+            if (cancelled()) throw GitHubException("Dibatalkan")
+            val path = pr.path; val it = pr.item
+            val head = "(${i + 1}/${items.size}) $path"
+            onProgress(head)
+            val useLfs = lfs.enabled && LfsUtil.isLfs(it.size, lfs.thresholdBytes, path.substringAfterLast('/'), lfs.extensions)
+            if (!useLfs) {
+                if (it.size > MAX_FILE_BYTES) {
+                    skipped.add("$path (${it.size / 1_000_000} MB > ${MAX_FILE_BYTES / 1_000_000} MB — aktifkan Git LFS untuk file ini)")
+                    return@forEachIndexed
+                }
+                val data = try { it.open()?.use { s -> s.readBytes() } } catch (e: Exception) { null }
+                if (data == null) { skipped.add("$path (tidak bisa dibaca)"); return@forEachIndexed }
+                if (remote[path] == gitBlobSha(data)) { unchanged++; return@forEachIndexed }
+                treeEntry(path, blob(data, "Unggah $path")); uploaded++
+                return@forEachIndexed
+            }
+            // ---- Git LFS ----
+            val hashed = try { it.open()?.use { s -> LfsUtil.hashStream(s) { n -> if (n % (8L shl 20) < (256L shl 10)) onProgress("$head — hash ${n / 1_000_000} MB") } } } catch (e: Exception) { null }
+            if (hashed == null) { skipped.add("$path (tidak bisa dibaca)"); return@forEachIndexed }
+            val (oid, size) = hashed
+            val pointer = LfsUtil.pointer(oid, size).toByteArray()
+            lfsPaths.add(path)
+            if (remote[path] == gitBlobSha(pointer)) { unchanged++; return@forEachIndexed }
+            val login = lfsLogin ?: login().also { l -> lfsLogin = l }
+            lfsUpload(repo, branch, login, oid, size, it, "$head — LFS") { m -> onProgress(m) }
+            treeEntry(path, blob(pointer, "Unggah pointer $path")); uploaded++; lfsCount++
+        }
+        if (lfsPaths.isNotEmpty()) {
+            onProgress("Memperbarui .gitattributes…")
+            val existing = remote[".gitattributes"]?.let { sha ->
+                val r = call("GET", "$repoPath/git/blobs/$sha")
+                if (r.first in 200..299) String(java.util.Base64.getMimeDecoder().decode(JSONObject(r.second).getString("content")), Charsets.UTF_8) else null
+            }
+            LfsUtil.mergeAttributes(existing, lfsPaths)?.let { merged ->
+                treeEntry(".gitattributes", blob(merged.toByteArray(Charsets.UTF_8), "Unggah .gitattributes")); uploaded++
+            }
+        }
+        if (uploaded == 0) return UploadResult(null, 0, unchanged, skipped, "Tidak ada perubahan — repo sudah sama dengan sumber.")
+
         onProgress("Membuat commit ($uploaded file)…")
         val tree = ok(call("POST", "$repoPath/git/trees", JSONObject().put("base_tree", baseTreeSha).put("tree", entries)), "Buat tree")
         val commit = ok(call("POST", "$repoPath/git/commits", JSONObject().put("message", message).put("tree", tree.getString("sha"))
@@ -199,22 +242,93 @@ class GitHubClient(private val token: String) {
         if (createBranch) ok(call("POST", "$repoPath/git/refs", JSONObject().put("ref", "refs/heads/$branch").put("sha", newSha)), "Buat branch")
         else ok(call("PATCH", "$repoPath/git/refs/heads/$branch", JSONObject().put("sha", newSha)), "Perbarui branch")
         return UploadResult("https://github.com/${repo.fullName}/commit/$newSha", uploaded, unchanged, skipped,
-            "Berhasil: $uploaded file diunggah, $unchanged tidak berubah.")
+            "Berhasil: $uploaded file diunggah" + (if (lfsCount > 0) " ($lfsCount lewat Git LFS)" else "") + ", $unchanged tidak berubah.")
+    }
+
+    // ------------------------------------------------------------------ Git LFS (batch API, transfer "basic")
+
+    private fun lfsJson(url: String, method: String, login: String, body: JSONObject, extra: Map<String, String> = emptyMap()): Pair<Int, String> {
+        val c = URL(url).openConnection() as HttpURLConnection
+        try {
+            c.requestMethod = method; c.connectTimeout = 20_000; c.readTimeout = 120_000
+            c.setRequestProperty("Accept", "application/vnd.git-lfs+json")
+            c.setRequestProperty("Content-Type", "application/vnd.git-lfs+json")
+            c.setRequestProperty("User-Agent", "WebDevStudio-Android")
+            val basic = java.util.Base64.getEncoder().encodeToString("$login:$token".toByteArray())
+            if (extra.keys.none { it.equals("Authorization", true) }) c.setRequestProperty("Authorization", "Basic $basic")
+            extra.forEach { (k, v) -> c.setRequestProperty(k, v) }
+            c.doOutput = true
+            c.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = c.responseCode
+            val text = (if (code in 200..299) c.inputStream else c.errorStream)?.use { String(it.readBytes(), Charsets.UTF_8) } ?: ""
+            return code to text
+        } catch (e: java.io.IOException) {
+            throw GitHubException("Git LFS: tidak dapat terhubung: ${e.message}")
+        } finally { c.disconnect() }
+    }
+
+    private fun lfsUpload(repo: GhRepo, branch: String, login: String, oid: String, size: Long, item: UploadItem,
+                          label: String, progress: (String) -> Unit) {
+        val batchUrl = "https://github.com/${repo.fullName}.git/info/lfs/objects/batch"
+        val req = JSONObject().put("operation", "upload").put("transfers", JSONArray().put("basic"))
+            .put("ref", JSONObject().put("name", "refs/heads/$branch")).put("hash_algo", "sha256")
+            .put("objects", JSONArray().put(JSONObject().put("oid", oid).put("size", size)))
+        val r = lfsJson(batchUrl, "POST", login, req)
+        if (r.first !in 200..299) {
+            val msg = runCatching { JSONObject(r.second).optString("message") }.getOrDefault("")
+            throw GitHubException("Git LFS batch gagal: HTTP ${r.first} $msg" + when (r.first) {
+                401, 403 -> " (token tanpa izin tulis / LFS dinonaktifkan / kuota LFS habis)"
+                404 -> " (repo tidak ditemukan atau LFS tidak tersedia)"
+                else -> ""
+            })
+        }
+        val obj = JSONObject(r.second).getJSONArray("objects").getJSONObject(0)
+        obj.optJSONObject("error")?.let { throw GitHubException("Git LFS: ${it.optString("message")} (kode ${it.optInt("code")})") }
+        val actions = obj.optJSONObject("actions") ?: return // objek sudah ada di penyimpanan LFS
+        actions.optJSONObject("upload")?.let { up ->
+            val href = up.getString("href")
+            val hdr = HashMap<String, String>()
+            up.optJSONObject("header")?.let { h -> h.keys().forEach { k -> hdr[k] = h.getString(k) } }
+            val c = URL(href).openConnection() as HttpURLConnection
+            try {
+                c.requestMethod = "PUT"; c.connectTimeout = 30_000; c.readTimeout = 600_000
+                c.setRequestProperty("User-Agent", "WebDevStudio-Android")
+                if (hdr.keys.none { it.equals("Content-Type", true) }) c.setRequestProperty("Content-Type", "application/octet-stream")
+                hdr.forEach { (k, v) -> if (!k.equals("Content-Length", true)) c.setRequestProperty(k, v) }
+                c.doOutput = true
+                c.setFixedLengthStreamingMode(size)
+                var sent = 0L; var lastReport = 0L
+                val input = item.open() ?: throw GitHubException("Tidak bisa membaca ${item.path}")
+                input.use { src ->
+                    c.outputStream.use { out ->
+                        val buf = ByteArray(256 * 1024)
+                        while (true) {
+                            val n = src.read(buf); if (n < 0) break
+                            out.write(buf, 0, n); sent += n
+                            if (sent - lastReport >= (2L shl 20)) { lastReport = sent; progress("$label ${sent * 100 / size}% (${sent / 1_000_000}/${size / 1_000_000} MB)") }
+                        }
+                    }
+                }
+                if (sent != size) throw GitHubException("Ukuran file berubah saat diunggah (${item.path}); coba lagi")
+                val code = c.responseCode
+                if (code !in 200..299) {
+                    val t = (c.errorStream ?: c.inputStream)?.use { String(it.readBytes(), Charsets.UTF_8) }?.take(300) ?: ""
+                    throw GitHubException("Unggah LFS gagal: HTTP $code $t")
+                }
+            } catch (e: java.io.IOException) {
+                throw GitHubException("Unggah LFS terputus: ${e.message}")
+            } finally { c.disconnect() }
+        }
+        actions.optJSONObject("verify")?.let { v ->
+            val hdr = HashMap<String, String>()
+            v.optJSONObject("header")?.let { h -> h.keys().forEach { k -> hdr[k] = h.getString(k) } }
+            val vr = lfsJson(v.getString("href"), "POST", login, JSONObject().put("oid", oid).put("size", size), hdr)
+            if (vr.first !in 200..299) throw GitHubException("Verifikasi LFS gagal: HTTP ${vr.first}")
+        }
     }
 
     companion object {
-        /** Terima: https://github.com/u/r(.git), https://user:token@github.com/u/r.git, git@github.com:u/r.git, u/r. */
-        fun parseRepoUrl(input: String): Pair<String, String>? {
-            var t = input.trim().removeSuffix("/").removeSuffix(".git")
-            if (t.isEmpty()) return null
-            t = t.substringAfter("github.com:", t).substringAfter("github.com/", t)
-            t = t.substringAfterLast('@', t).removePrefix("https://").removePrefix("http://")
-            val parts = t.split('/').filter { it.isNotEmpty() }
-            if (parts.size != 2) return null
-            val ok = Regex("[A-Za-z0-9._-]+")
-            return if (ok.matches(parts[0]) && ok.matches(parts[1])) parts[0] to parts[1] else null
-        }
-
+        fun parseRepoUrl(input: String): Pair<String, String>? = LfsUtil.parseRepoUrl(input)
         const val MAX_FILES = 3000
         const val MAX_FILE_BYTES = 25_000_000L
     }

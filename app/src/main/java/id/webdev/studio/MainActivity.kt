@@ -60,7 +60,7 @@ import id.webdev.studio.ui.ServersScreen
 import id.webdev.studio.ui.SettingsScreen
 import id.webdev.studio.ui.WebDevTheme
 
-private enum class Tab { HOME, PROJECTS, SERVERS, SETTINGS }
+private enum class Tab { HOME, PROJECTS, SERVERS, GITHUB, SETTINGS }
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
@@ -148,6 +148,7 @@ private fun Root(vm: AppViewModel) {
                 Triple(Tab.HOME, "Home", Icons.Filled.Home),
                 Triple(Tab.PROJECTS, "Projects", Icons.Filled.List),
                 Triple(Tab.SERVERS, "Servers", Icons.Filled.PlayArrow),
+                Triple(Tab.GITHUB, "GitHub", id.webdev.studio.ui.AppIcons.Upload),
                 Triple(Tab.SETTINGS, "Settings", Icons.Filled.Settings)
             )
             val content: @Composable () -> Unit = {
@@ -168,6 +169,7 @@ private fun Root(vm: AppViewModel) {
                             onOpen = { explorerId = it.id }, onPreview = { preview(it) })
                         Tab.SERVERS -> ServersScreen(vm, onPreview = { preview(it) },
                             onLogs = { browserTab = 3; browserId = it.id })
+                        Tab.GITHUB -> id.webdev.studio.ui.GitHubScreen(vm)
                         Tab.SETTINGS -> SettingsScreen(vm, onPickRuntimeZip = {
                             runtimeZipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
                         })

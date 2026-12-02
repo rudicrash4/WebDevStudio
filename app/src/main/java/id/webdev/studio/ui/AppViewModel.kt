@@ -315,6 +315,84 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ---------- GitHub Uploader: file & folder apa pun (+ Git LFS) ----------
+
+    class UploadSelection(val uri: android.net.Uri, val name: String, val isDir: Boolean, val size: Long)
+
+    val ghItems = androidx.compose.runtime.mutableStateListOf<UploadSelection>()
+
+    fun ghAddFiles(uris: List<android.net.Uri>) {
+        for (u in uris) {
+            if (ghItems.any { it.uri == u }) continue
+            var name = u.lastPathSegment?.substringAfterLast('/') ?: "file"
+            var size = -1L
+            try {
+                app.contentResolver.query(u, null, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val ni = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME); if (ni >= 0) c.getString(ni)?.let { name = it }
+                        val si = c.getColumnIndex(android.provider.OpenableColumns.SIZE); if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                    }
+                }
+                if (size < 0) size = app.contentResolver.openFileDescriptor(u, "r")?.use { it.statSize } ?: -1L
+            } catch (_: Exception) {}
+            ghItems.add(UploadSelection(u, name, false, size))
+        }
+    }
+
+    fun ghAddFolder(uri: android.net.Uri) {
+        if (ghItems.any { it.uri == uri }) return
+        val name = androidx.documentfile.provider.DocumentFile.fromTreeUri(app, uri)?.name ?: "folder"
+        ghItems.add(UploadSelection(uri, name, true, -1L))
+    }
+
+    fun ghRemoveItem(s: UploadSelection) { ghItems.remove(s) }
+    fun ghClearItems() { ghItems.clear() }
+
+    fun ghPushItems(repoUrl: String, user: String, tokenInput: String, branch: String, message: String, subdir: String,
+                    lfsEnabled: Boolean, lfsThresholdMb: Int, lfsExtensions: String) {
+        val parsed = GitHubClient.parseRepoUrl(repoUrl)
+        val token = tokenInput.trim().ifEmpty { app.vault.load() ?: "" }
+        if (parsed == null) { ghResult = Result.failure(GitHubException("Link repo tidak valid. Contoh: https://github.com/username/repo.git")); return }
+        if (token.isEmpty()) { ghResult = Result.failure(GitHubException("Token belum diisi")); return }
+        if (ghItems.isEmpty()) { ghResult = Result.failure(GitHubException("Pilih file atau folder dulu")); return }
+        val selection = ghItems.toList()
+        val lfs = id.webdev.studio.github.LfsConfig(lfsEnabled, lfsThresholdMb.coerceAtLeast(1) * 1_000_000L,
+            id.webdev.studio.github.LfsUtil.parseExtensions(lfsExtensions))
+        ghCancel = false; ghResult = null
+        viewModelScope.launch {
+            ghBusy = "Memverifikasi token…"
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val client = GitHubClient(token)
+                    val login = client.login()
+                    val owner = parsed.first
+                    var created = false
+                    val repo = client.getRepo(owner, parsed.second) ?: run {
+                        if (!owner.equals(login, true) && !owner.equals(user.trim(), true))
+                            throw GitHubException("Repo $owner/${parsed.second} tidak ditemukan (atau token tidak punya akses).")
+                        ghBusy = "Repo belum ada, membuat ${parsed.second} (privat)…"
+                        created = true
+                        client.createRepo(parsed.second, true)
+                    }
+                    val br = branch.trim().ifEmpty { repo.defaultBranch }
+                    val skipped = ArrayList<String>()
+                    val list = ArrayList<id.webdev.studio.github.UploadItem>()
+                    ghBusy = "Membaca file…"
+                    for (sel in selection) {
+                        if (!sel.isDir) list.add(id.webdev.studio.github.UploadItem(sel.name, sel.size) { app.contentResolver.openInputStream(sel.uri) })
+                        else list.addAll(client.collect(id.webdev.studio.fs.SafFs(app, sel.uri), sel.name + "/", skipped) { ghCancel })
+                    }
+                    val r = client.uploadItems(list, skipped, repo, br, message.ifBlank { "Upload dari WebDev Studio" }, subdir,
+                        onProgress = { m -> ghBusy = m }, cancelled = { ghCancel }, lfs = lfs)
+                    app.vault.save(token); app.vault.login = user.trim().ifEmpty { login }
+                    if (created) r.copy(message = "Repo baru dibuat (privat). " + r.message) else r
+                }
+            }
+            ghResult = res
+            ghBusy = null
+        }
+    }
+
     companion object {
         const val COMPAT_ID = "__compat"
         const val COMPAT_PORT = 9400
