@@ -71,7 +71,7 @@ class UploadCenter(private val app: WebDevApp) {
     fun cancelUpload() { cancel = true }
 
     private var lastNotif = 0L
-    private fun setBusy(m: String) {
+    private fun report(m: String) {
         busy = m
         val now = System.currentTimeMillis()
         if (now - lastNotif > 1000) { lastNotif = now; UploadService.update(app, m) }
@@ -101,13 +101,13 @@ class UploadCenter(private val app: WebDevApp) {
         val client = GitHubClient(token)
         client.cancelled = { cancel }
         client.online = { NetUtil.isOnline(app) }
-        client.status = { setBusy(it) }
+        client.status = { report(it) }
         client.knownBlobs = job.blobs
         client.knownLfs = job.lfs
         var lastSave = System.currentTimeMillis()
         client.onJournal = { val n = System.currentTimeMillis(); if (n - lastSave > 2000) { lastSave = n; persist(job) } }
 
-        setBusy("Memverifikasi token…")
+        report("Memverifikasi token…")
         val login = client.login()
         app.vault.save(token); app.vault.login = job.user.trim().ifEmpty { login }
         val owner = parsed.first
@@ -115,14 +115,14 @@ class UploadCenter(private val app: WebDevApp) {
         val repo = client.getRepo(owner, parsed.second) ?: run {
             if (!owner.equals(login, true) && !owner.equals(job.user.trim(), true))
                 throw GitHubException("Repo $owner/${parsed.second} tidak ditemukan (atau token tidak punya akses).")
-            setBusy("Repo belum ada, membuat ${parsed.second} (privat)…")
+            report("Repo belum ada, membuat ${parsed.second} (privat)…")
             created = true
             client.createRepo(parsed.second, true)
         }
         val br = job.branch.trim().ifEmpty { repo.defaultBranch }
         val skipped = ArrayList<String>()
         val list = ArrayList<UploadItem>()
-        setBusy("Membaca file…")
+        report("Membaca file…")
         for (sel in job.items) {
             val uri = Uri.parse(sel.uri)
             if (!sel.isDir) list.add(UploadItem(sel.name, sel.size) { app.contentResolver.openInputStream(uri) })
@@ -134,7 +134,7 @@ class UploadCenter(private val app: WebDevApp) {
         }
         val lfs = LfsConfig(job.lfsEnabled, job.lfsMb.coerceAtLeast(1) * 1_000_000L, LfsUtil.parseExtensions(job.lfsExt))
         val r = client.uploadItems(list, skipped, repo, br, job.message.ifBlank { "Upload dari WebDev Studio" }, job.subdir,
-            onProgress = { setBusy(it) }, cancelled = { cancel }, lfs = lfs)
+            onProgress = { report(it) }, cancelled = { cancel }, lfs = lfs)
         return if (created) r.copy(message = "Repo baru dibuat (privat). " + r.message) else r
     }
 }
