@@ -271,11 +271,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var ghBusy: String?
         get() = app.uploads.busy
         set(v) { app.uploads.busy = v }
-        private set
     var ghResult: Result<UploadResult>?
         get() = app.uploads.result
         set(v) { app.uploads.result = v }
-        private set
     @Volatile private var ghCancel = false
 
     fun ghSavedUser(): String = app.vault.login ?: ""
