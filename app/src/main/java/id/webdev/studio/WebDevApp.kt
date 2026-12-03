@@ -13,6 +13,7 @@ class WebDevApp : Application() {
     lateinit var runtime: NodeRuntime
     lateinit var servers: ServerManager
     lateinit var vault: TokenVault
+    lateinit var uploads: id.webdev.studio.github.UploadCenter
 
     override fun onCreate() {
         super.onCreate()
@@ -21,5 +22,6 @@ class WebDevApp : Application() {
         runtime = NodeRuntime(this)
         vault = TokenVault(this)
         servers = ServerManager(this, runtime, settings)
+        uploads = id.webdev.studio.github.UploadCenter(this)
     }
 }

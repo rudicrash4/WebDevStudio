@@ -158,3 +158,11 @@ Token disimpan terenkripsi; kolom token boleh kosong untuk pemakaian berikutnya.
 
 GameCube 4Player (React 19 + Vite 8 + TS + Three.js → Development), YSMParser Web 0.3.6 (HTML+WASM → Static),
 RPG 3D Prototype (Three.js; Static atau Development), NES Mario v1.1.1 (PWA → Static). Isi proyek tidak diubah.
+
+
+## Unggah GitHub tahan-putus (v0.7.0)
+
+- **Latar belakang**: unggahan berjalan lewat foreground service (notifikasi dengan tombol Batalkan, wake lock + Wi-Fi lock). Aplikasi boleh ditinggal/layar mati; pada Android yang agresif menghemat baterai, ketuk "Izinkan" di tab GitHub.
+- **Koneksi putus**: aplikasi menunggu jaringan kembali lalu lanjut sendiri (backoff, tanpa batas selama tidak dibatalkan); 5xx dan batas laju GitHub (Retry-After) ditangani. Koneksi macet >90 detik diputus dan diulang.
+- **Lanjutkan**: pekerjaan disimpan (sumber + jurnal blob/objek LFS yang sudah selesai). Jika gagal atau aplikasi dimatikan, kartu "Unggahan belum selesai" → ▶ Lanjutkan. Catatan jujur: protokol LFS basic GitHub tidak bisa menyambung sebagian satu file; file yang terputus di tengah diulang dari awal, file lain yang sudah selesai tidak diulang.
+- **Git LFS otomatis**: default menyala; file > 25 MB otomatis lewat LFS (pointer + .gitattributes dibuat aplikasi). Label "LFS" tampil per file; pengaturan batas/ekstensi ada di "Pengaturan lanjutan". Batas GitHub: 2 GiB per file.

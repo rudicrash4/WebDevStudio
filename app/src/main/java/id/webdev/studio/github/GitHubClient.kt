@@ -14,7 +14,10 @@ class UploadItem(val path: String, val size: Long, val open: () -> InputStream?)
 
 data class LfsConfig(val enabled: Boolean = false, val thresholdBytes: Long = 25_000_000L, val extensions: Set<String> = emptySet())
 
-class GitHubException(message: String, val code: Int = -1) : Exception(message)
+open class GitHubException(message: String, val code: Int = -1) : Exception(message)
+
+/** Gangguan jaringan / server sementara: aman diulang. */
+class NetException(message: String) : GitHubException(message)
 
 data class GhRepo(val fullName: String, val defaultBranch: String, val private: Boolean, val empty: Boolean = false)
 
@@ -23,15 +26,38 @@ data class UploadResult(val commitUrl: String?, val uploaded: Int, val unchanged
 /** Klien GitHub REST API minimal (tanpa dependensi) — Git Data API untuk satu commit berisi banyak file. */
 class GitHubClient(private val token: String) {
 
+    /** Dibaca oleh pemanggil; diatur sebelum upload untuk mode tahan-putus & resume. */
+    @Volatile var cancelled: () -> Boolean = { false }
+    var online: () -> Boolean = { true }
+    var status: (String) -> Unit = {}
+    /** SHA blob yang sudah dibuat di GitHub & oid LFS yang sudah tersimpan (jurnal resume). */
+    var knownBlobs: MutableSet<String> = HashSet()
+    var knownLfs: MutableSet<String> = HashSet()
+    var onJournal: () -> Unit = {}
+
+    private fun checkCancel() { if (cancelled()) throw GitHubException("Dibatalkan") }
+
+    /** Tunggu sampai ada jaringan lalu jeda (backoff) sebelum mencoba lagi. Tidak pernah menyerah selama pengguna belum membatalkan. */
+    private fun pause(attempt: Int, why: String) {
+        while (!online()) { checkCancel(); status("Tidak ada koneksi — menunggu jaringan… (progres tersimpan, akan lanjut otomatis)"); Thread.sleep(2000) }
+        val secs = minOf(30, 2 shl minOf(attempt, 4))
+        for (s in secs downTo 1) { checkCancel(); status("$why — mencoba lagi ${s} dtk"); Thread.sleep(1000) }
+    }
+
+    private fun waitSeconds(s: Int, why: String) {
+        for (i in s downTo 1) { checkCancel(); status("$why — lanjut ${i} dtk"); Thread.sleep(1000) }
+    }
+
     private fun call(method: String, path: String, body: JSONObject? = null): Pair<Int, String> {
         val url = if (path.startsWith("http")) path else "https://api.github.com$path"
         var attempt = 0
         while (true) {
+            checkCancel()
             attempt++
             val c = URL(url).openConnection() as HttpURLConnection
             try {
                 c.requestMethod = method
-                c.connectTimeout = 20_000; c.readTimeout = 120_000
+                c.connectTimeout = 20_000; c.readTimeout = 180_000
                 c.setRequestProperty("Authorization", "Bearer $token")
                 c.setRequestProperty("Accept", "application/vnd.github+json")
                 c.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
@@ -43,11 +69,18 @@ class GitHubClient(private val token: String) {
                 }
                 val code = c.responseCode
                 val text = (if (code in 200..299) c.inputStream else c.errorStream)?.use { String(it.readBytes(), Charsets.UTF_8) } ?: ""
-                if ((code == 502 || code == 503 || code == 504) && attempt < 3) { Thread.sleep(1500L * attempt); continue }
+                if ((code == 502 || code == 503 || code == 504) && attempt < 8) { pause(attempt, "Server GitHub sibuk (HTTP $code)"); continue }
+                if ((code == 403 || code == 429) && attempt < 5) {
+                    val ra = c.getHeaderField("Retry-After")?.toIntOrNull()
+                    val reset = if (c.getHeaderField("x-ratelimit-remaining") == "0") c.getHeaderField("x-ratelimit-reset")?.toLongOrNull() else null
+                    val wait = ra ?: reset?.let { (it - System.currentTimeMillis() / 1000 + 2).toInt() }
+                    if (wait != null && wait in 1..900) { waitSeconds(wait, "Kena batas laju GitHub"); continue }
+                }
                 return code to text
             } catch (e: java.io.IOException) {
-                if (attempt < 3) { Thread.sleep(1500L * attempt); continue }
-                throw GitHubException("Tidak dapat terhubung ke GitHub: ${e.message}")
+                if (attempt >= 40) throw GitHubException("Tidak dapat terhubung ke GitHub: ${e.message}")
+                pause(attempt, "Koneksi terputus")
+                continue
             } finally { c.disconnect() }
         }
     }
@@ -207,8 +240,10 @@ class GitHubClient(private val token: String) {
                 }
                 val data = try { it.open()?.use { s -> s.readBytes() } } catch (e: Exception) { null }
                 if (data == null) { skipped.add("$path (tidak bisa dibaca)"); return@forEachIndexed }
-                if (remote[path] == gitBlobSha(data)) { unchanged++; return@forEachIndexed }
-                treeEntry(path, blob(data, "Unggah $path")); uploaded++
+                val sha = gitBlobSha(data)
+                if (remote[path] == sha) { unchanged++; return@forEachIndexed }
+                if (sha !in knownBlobs) { blob(data, "Unggah $path"); knownBlobs.add(sha); onJournal() }
+                treeEntry(path, sha); uploaded++
                 return@forEachIndexed
             }
             // ---- Git LFS ----
@@ -220,7 +255,9 @@ class GitHubClient(private val token: String) {
             if (remote[path] == gitBlobSha(pointer)) { unchanged++; return@forEachIndexed }
             val login = lfsLogin ?: login().also { l -> lfsLogin = l }
             lfsUpload(repo, branch, login, oid, size, it, "$head — LFS") { m -> onProgress(m) }
-            treeEntry(path, blob(pointer, "Unggah pointer $path")); uploaded++; lfsCount++
+            val psha = gitBlobSha(pointer)
+            if (psha !in knownBlobs) { blob(pointer, "Unggah pointer $path"); knownBlobs.add(psha); onJournal() }
+            treeEntry(path, psha); uploaded++; lfsCount++
         }
         if (lfsPaths.isNotEmpty()) {
             onProgress("Memperbarui .gitattributes…")
@@ -263,21 +300,41 @@ class GitHubClient(private val token: String) {
             val text = (if (code in 200..299) c.inputStream else c.errorStream)?.use { String(it.readBytes(), Charsets.UTF_8) } ?: ""
             return code to text
         } catch (e: java.io.IOException) {
-            throw GitHubException("Git LFS: tidak dapat terhubung: ${e.message}")
+            throw NetException("Git LFS: tidak dapat terhubung: ${e.message}")
         } finally { c.disconnect() }
     }
 
+    /** Unggah satu objek LFS. Jaringan putus → tunggu, lalu ulangi file ini dari awal (protokol basic LFS tidak mendukung sambung sebagian). */
     private fun lfsUpload(repo: GhRepo, branch: String, login: String, oid: String, size: Long, item: UploadItem,
+                          label: String, progress: (String) -> Unit) {
+        if (oid in knownLfs) return
+        var attempt = 0
+        while (true) {
+            checkCancel()
+            try {
+                lfsUploadOnce(repo, branch, login, oid, size, item, label, progress)
+                knownLfs.add(oid); onJournal(); return
+            } catch (e: NetException) {
+                checkCancel()
+                attempt++
+                if (attempt >= 60) throw GitHubException("Gagal setelah $attempt percobaan: ${e.message}")
+                pause(attempt, "Terputus, file diulang dari awal")
+            }
+        }
+    }
+
+    private fun lfsUploadOnce(repo: GhRepo, branch: String, login: String, oid: String, size: Long, item: UploadItem,
                           label: String, progress: (String) -> Unit) {
         val batchUrl = "https://github.com/${repo.fullName}.git/info/lfs/objects/batch"
         val req = JSONObject().put("operation", "upload").put("transfers", JSONArray().put("basic"))
             .put("ref", JSONObject().put("name", "refs/heads/$branch")).put("hash_algo", "sha256")
             .put("objects", JSONArray().put(JSONObject().put("oid", oid).put("size", size)))
         val r = lfsJson(batchUrl, "POST", login, req)
+        if (r.first >= 500) throw NetException("Git LFS batch: HTTP ${r.first}")
         if (r.first !in 200..299) {
             val msg = runCatching { JSONObject(r.second).optString("message") }.getOrDefault("")
             throw GitHubException("Git LFS batch gagal: HTTP ${r.first} $msg" + when (r.first) {
-                401, 403 -> " (token tanpa izin tulis / LFS dinonaktifkan / kuota LFS habis)"
+                401, 403 -> " (token tanpa izin tulis, ATAU kuota Git LFS akun habis — cek github.com/settings/billing; token fine-grained perlu izin Contents: Read and write)"
                 404 -> " (repo tidak ditemukan atau LFS tidak tersedia)"
                 else -> ""
             })
@@ -290,8 +347,16 @@ class GitHubClient(private val token: String) {
             val hdr = HashMap<String, String>()
             up.optJSONObject("header")?.let { h -> h.keys().forEach { k -> hdr[k] = h.getString(k) } }
             val c = URL(href).openConnection() as HttpURLConnection
+            val last = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+            // pengawas: koneksi macet tanpa error (mis. pindah jaringan) → putuskan agar bisa diulang
+            val wd = Thread {
+                while (true) {
+                    try { Thread.sleep(5000) } catch (_: InterruptedException) { return@Thread }
+                    if (System.currentTimeMillis() - last.get() > 90_000 || cancelled()) { try { c.disconnect() } catch (_: Exception) {}; return@Thread }
+                }
+            }.also { it.isDaemon = true; it.start() }
             try {
-                c.requestMethod = "PUT"; c.connectTimeout = 30_000; c.readTimeout = 600_000
+                c.requestMethod = "PUT"; c.connectTimeout = 30_000; c.readTimeout = 300_000
                 c.setRequestProperty("User-Agent", "WebDevStudio-Android")
                 if (hdr.keys.none { it.equals("Content-Type", true) }) c.setRequestProperty("Content-Type", "application/octet-stream")
                 hdr.forEach { (k, v) -> if (!k.equals("Content-Length", true)) c.setRequestProperty(k, v) }
@@ -304,25 +369,29 @@ class GitHubClient(private val token: String) {
                         val buf = ByteArray(256 * 1024)
                         while (true) {
                             val n = src.read(buf); if (n < 0) break
-                            out.write(buf, 0, n); sent += n
+                            out.write(buf, 0, n); sent += n; last.set(System.currentTimeMillis())
+                            if (cancelled()) throw GitHubException("Dibatalkan")
                             if (sent - lastReport >= (2L shl 20)) { lastReport = sent; progress("$label ${sent * 100 / size}% (${sent / 1_000_000}/${size / 1_000_000} MB)") }
                         }
                     }
                 }
                 if (sent != size) throw GitHubException("Ukuran file berubah saat diunggah (${item.path}); coba lagi")
+                last.set(System.currentTimeMillis() + 210_000) // beri waktu server memproses
                 val code = c.responseCode
+                if (code >= 500) throw NetException("Unggah LFS: HTTP $code")
                 if (code !in 200..299) {
                     val t = (c.errorStream ?: c.inputStream)?.use { String(it.readBytes(), Charsets.UTF_8) }?.take(300) ?: ""
                     throw GitHubException("Unggah LFS gagal: HTTP $code $t")
                 }
             } catch (e: java.io.IOException) {
-                throw GitHubException("Unggah LFS terputus: ${e.message}")
-            } finally { c.disconnect() }
+                throw NetException("Unggah LFS terputus: ${e.message}")
+            } finally { wd.interrupt(); c.disconnect() }
         }
         actions.optJSONObject("verify")?.let { v ->
             val hdr = HashMap<String, String>()
             v.optJSONObject("header")?.let { h -> h.keys().forEach { k -> hdr[k] = h.getString(k) } }
             val vr = lfsJson(v.getString("href"), "POST", login, JSONObject().put("oid", oid).put("size", size), hdr)
+            if (vr.first >= 500) throw NetException("Verifikasi LFS: HTTP ${vr.first}")
             if (vr.first !in 200..299) throw GitHubException("Verifikasi LFS gagal: HTTP ${vr.first}")
         }
     }

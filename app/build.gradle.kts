@@ -21,7 +21,7 @@ android {
         targetSdk = 28
         // versionCode naik otomatis di CI (nomor run GitHub Actions) agar setiap APK baru dapat memperbarui yang lama.
         versionCode = 1000 + (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0)
-        versionName = "0.6.0"
+        versionName = "0.7.0"
     }
 
     // Kunci penandatangan TETAP (app/debug.keystore) untuk semua build. Tanpa ini setiap runner CI

@@ -268,9 +268,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------- GitHub ----------
 
-    var ghBusy by mutableStateOf<String?>(null)
+    var ghBusy: String?
+        get() = app.uploads.busy
+        set(v) { app.uploads.busy = v }
         private set
-    var ghResult by mutableStateOf<Result<UploadResult>?>(null)
+    var ghResult: Result<UploadResult>?
+        get() = app.uploads.result
+        set(v) { app.uploads.result = v }
         private set
     @Volatile private var ghCancel = false
 
@@ -279,7 +283,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun ghHasToken(): Boolean = app.vault.load() != null
     fun ghForget() { app.vault.clear(); toast = "Token GitHub dihapus dari perangkat" }
     fun ghClearResult() { ghResult = null }
-    fun ghCancelUpload() { ghCancel = true }
+    fun ghCancelUpload() { ghCancel = true; app.uploads.cancelUpload() }
+    val ghPending get() = app.uploads.pending
+    fun ghDiscardPending() = app.uploads.discardPending()
+
+    /** Lanjutkan unggahan yang terhenti memakai sumber, pengaturan & jurnal yang tersimpan. */
+    fun ghResume() { app.uploads.pending?.let { app.uploads.start(it, "") } }
 
     /** Ekspor proyek ke repo GitHub: cukup link repo, username, dan token (token kosong = pakai yang tersimpan). */
     fun ghPush(p: Project, repoUrl: String, user: String, tokenInput: String, branch: String, message: String, subdir: String) {
@@ -288,11 +297,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (parsed == null) { ghResult = Result.failure(GitHubException("Link repo tidak valid. Contoh: https://github.com/username/repo.git")); return }
         if (token.isEmpty()) { ghResult = Result.failure(GitHubException("Token belum diisi")); return }
         ghCancel = false; ghResult = null
+        id.webdev.studio.services.UploadService.start(app)
         viewModelScope.launch {
             ghBusy = "Memverifikasi token…"
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     val client = GitHubClient(token)
+                    client.cancelled = { ghCancel }
+                    client.online = { id.webdev.studio.github.NetUtil.isOnline(app) }
+                    client.status = { m -> ghBusy = m }
                     val login = client.login()
                     val owner = parsed.first
                     var created = false
@@ -312,6 +325,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
             ghResult = res
             ghBusy = null
+            id.webdev.studio.services.UploadService.finish(app, res.fold({ it.message }, { "Terhenti: ${it.message}" }), res.isSuccess)
         }
     }
 
@@ -335,6 +349,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (size < 0) size = app.contentResolver.openFileDescriptor(u, "r")?.use { it.statSize } ?: -1L
             } catch (_: Exception) {}
+            try { app.contentResolver.takePersistableUriPermission(u, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
             ghItems.add(UploadSelection(u, name, false, size))
         }
     }
@@ -350,47 +365,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun ghPushItems(repoUrl: String, user: String, tokenInput: String, branch: String, message: String, subdir: String,
                     lfsEnabled: Boolean, lfsThresholdMb: Int, lfsExtensions: String) {
-        val parsed = GitHubClient.parseRepoUrl(repoUrl)
-        val token = tokenInput.trim().ifEmpty { app.vault.load() ?: "" }
-        if (parsed == null) { ghResult = Result.failure(GitHubException("Link repo tidak valid. Contoh: https://github.com/username/repo.git")); return }
-        if (token.isEmpty()) { ghResult = Result.failure(GitHubException("Token belum diisi")); return }
+        if (GitHubClient.parseRepoUrl(repoUrl) == null) { ghResult = Result.failure(GitHubException("Link repo tidak valid. Contoh: https://github.com/username/repo.git")); return }
+        if (tokenInput.isBlank() && app.vault.load().isNullOrEmpty()) { ghResult = Result.failure(GitHubException("Token belum diisi")); return }
         if (ghItems.isEmpty()) { ghResult = Result.failure(GitHubException("Pilih file atau folder dulu")); return }
-        val selection = ghItems.toList()
-        val lfs = id.webdev.studio.github.LfsConfig(lfsEnabled, lfsThresholdMb.coerceAtLeast(1) * 1_000_000L,
-            id.webdev.studio.github.LfsUtil.parseExtensions(lfsExtensions))
-        ghCancel = false; ghResult = null
-        viewModelScope.launch {
-            ghBusy = "Memverifikasi token…"
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    val client = GitHubClient(token)
-                    val login = client.login()
-                    val owner = parsed.first
-                    var created = false
-                    val repo = client.getRepo(owner, parsed.second) ?: run {
-                        if (!owner.equals(login, true) && !owner.equals(user.trim(), true))
-                            throw GitHubException("Repo $owner/${parsed.second} tidak ditemukan (atau token tidak punya akses).")
-                        ghBusy = "Repo belum ada, membuat ${parsed.second} (privat)…"
-                        created = true
-                        client.createRepo(parsed.second, true)
-                    }
-                    val br = branch.trim().ifEmpty { repo.defaultBranch }
-                    val skipped = ArrayList<String>()
-                    val list = ArrayList<id.webdev.studio.github.UploadItem>()
-                    ghBusy = "Membaca file…"
-                    for (sel in selection) {
-                        if (!sel.isDir) list.add(id.webdev.studio.github.UploadItem(sel.name, sel.size) { app.contentResolver.openInputStream(sel.uri) })
-                        else list.addAll(client.collect(id.webdev.studio.fs.SafFs(app, sel.uri), sel.name + "/", skipped) { ghCancel })
-                    }
-                    val r = client.uploadItems(list, skipped, repo, br, message.ifBlank { "Upload dari WebDev Studio" }, subdir,
-                        onProgress = { m -> ghBusy = m }, cancelled = { ghCancel }, lfs = lfs)
-                    app.vault.save(token); app.vault.login = user.trim().ifEmpty { login }
-                    if (created) r.copy(message = "Repo baru dibuat (privat). " + r.message) else r
-                }
-            }
-            ghResult = res
-            ghBusy = null
-        }
+        val job = id.webdev.studio.github.SavedJob(repoUrl.trim(), user.trim(), branch.trim(), message, subdir, lfsEnabled,
+            lfsThresholdMb.coerceAtLeast(1), lfsExtensions,
+            ghItems.map { id.webdev.studio.github.SavedItem(it.uri.toString(), it.name, it.isDir, it.size) })
+        app.uploads.start(job, tokenInput)
     }
 
     companion object {
